@@ -1,5 +1,7 @@
 # Forge Neo Toolkit
 
+## On-demand grids
+
 Create a grid from the current **txt2img** or **img2img** gallery whenever you want one. Automatic grid creation can stay off.
 
 1. Generate at least two images in one run.
@@ -9,6 +11,22 @@ Create a grid from the current **txt2img** or **img2img** gallery whenever you w
 The button uses Forge Neo’s grid layout, background and batch size. It skips existing native grids and replaces its own previous grid. It uses the first individual image’s generation information. The toolbar Save action keeps the manual save directory and uses Forge Neo’s automatic grid naming and file format settings. Numbered grids use the `grid-0000` sequence in that directory. With extended grid filenames enabled, Forge applies your configured filename pattern.
 
 The preview download button and **Save image as** use the grid filename and format at preview time. Numbering uses the next available grid number in the toolbar Save directory. Creating the preview only writes temporary files. Browser downloads to a different folder do not advance Forge’s counter, and the browser may add a suffix for duplicate names. A later toolbar Save uses the date and time of that save.
+
+## Img2img dimensions
+
+In **Resize to**, enable **Preserve source aspect ratio** to use the larger of Width and Height as the long side of each image. With 1024 × 768 selected, a 2:1 source becomes 1024 × 512 and a portrait 1:2 source becomes 512 × 1024. Toolkit rounds both dimensions to Forge’s resolution step and keeps them at least 64 pixels. For batch jobs it uses each source’s dimensions before Forge rounds the input size.
+
+The checkbox defaults to off. The img2img Width and Height sliders extend from the stock 2048 maximum to 4048 pixels. Other custom limits and txt2img are unchanged.
+
+## Test grid API
+
+When Forge runs with `--api`, clients can use `GET /sdapi/v1/test-grid-control` to check availability. Send a POST to the same endpoint with the active grid’s `task_id` and an `action` of `pause`, `resume`, `stop` or `status`. The ID must begin with `task(test-grid-` and match Forge’s current task. Other jobs return HTTP 409. Forge’s API authentication settings apply.
+
+Pause takes effect at the next denoising callback. The returned `phase` changes from `pausing` to `paused` when the worker is waiting. This API is for test grid clients and does not add buttons to the gallery.
+
+## Legacy extensions
+
+Toolkit provides the old `modules.generation_parameters_copypaste` import through Forge Neo’s `modules.infotext_utils` when the original module is missing. Restart Forge after installing or disabling Toolkit so imports are refreshed.
 
 ## Installation
 
@@ -28,4 +46,4 @@ Restart Forge Neo after installation. No additional packages or core edits are r
 
 ## Compatibility and testing
 
-Tested with Forge Neo `7d6fd36c` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
+Tested with Forge Neo `8b582a82` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
