@@ -1,5 +1,35 @@
 # Forge Neo Toolkit
 
+## X/Y/Z plot (Neo Toolkit)
+
+Use this plot to follow a row across a wide comparison grid. The example below uses solid colors as image placeholders. Row 2 shows how adjacent LoRA tags wrap onto separate lines. The numbers repeat between columns 1 and 2, then 3 and 4.
+
+![Midnight grid with alternating rows, wrapped LoRA labels and numbered image pairs](docs/images/xyz-grid.png)
+
+### Set up a plot
+
+Restart Forge after installing or updating the toolkit. In **txt2img** or **img2img**, select **X/Y/Z plot (Neo Toolkit)** from the Script menu. Choose your axes as you would in Forge’s built-in plot and leave **Draw legend** enabled. The original **X/Y/Z plot** remains available.
+
+![Forge controls with axis selectors and three panels for grid layout, seeds and output, and row numbers](docs/images/xyz-controls.png)
+
+- **Grid layout** controls the theme, row count and spacing. **Midnight** (default) and **Light stripes** alternate row colors. **Charcoal** uses a solid dark background and **Classic** uses black text on white.
+- **Seeds & output** groups Forge’s seed variations, individual image and subgrid options, and text input mode.
+- **Row numbers** lets you toggle **Large index beside label** and **Index between pairs** independently. Both start enabled. The smaller numbers default to 22 px in the middle of each gap. You can move them to the top or bottom and change their size.
+
+The **Grid margins** setting stays fixed even for multi-digit numbers. If a number needs more space, its box overlaps the image edges in the plot. The individual images stay unchanged.
+
+### API settings
+
+Set `script_name` to `X/Y/Z plot (Neo Toolkit)`. Keep the standard 19 Forge Neo plot arguments in order and append these five values to `script_args`.
+
+| Argument | Setting | Default | Accepted values |
+| --- | --- | --- | --- |
+| 20 | Theme | `"Midnight"` | `"Midnight"`, `"Charcoal"`, `"Light stripes"`, `"Classic"` |
+| 21 | Large index beside label | `true` | `true` or `false` |
+| 22 | Index between pairs | `true` | `true` or `false` |
+| 23 | Position | `"Middle"` | `"Top"`, `"Middle"`, `"Bottom"` |
+| 24 | Between-image size | `22` | 8–96 pixels |
+
 ## On-demand grids
 
 Create a grid from the current **txt2img** or **img2img** gallery whenever you want one. Automatic grid creation can stay off.
