@@ -1,5 +1,9 @@
 # Forge Neo Toolkit
 
+Create gallery grids on demand, customize X/Y/Z plot labels and row numbers, and preserve source aspect ratios in img2img.
+
+[Installation](#installation) · [On-demand grids](#on-demand-grids) · [Img2img dimensions](#img2img-dimensions) · [Test grid API](#test-grid-api)
+
 ## X/Y/Z plot (Neo Toolkit)
 
 Use this plot to follow a row across a wide comparison grid. The example below uses solid colors as image placeholders. Row 2 shows how adjacent LoRA tags wrap onto separate lines. The numbers repeat between columns 1 and 2, then 3 and 4.
@@ -77,3 +81,7 @@ Restart Forge Neo after installation. No additional packages or core edits are r
 ## Compatibility and testing
 
 Tested with Forge Neo `8b582a82` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
+
+## License
+
+[MIT](LICENSE). Forge Neo and its native scripts retain their own licenses.
