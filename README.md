@@ -2,7 +2,16 @@
 
 Create gallery grids on demand, customize X/Y/Z plot labels and row numbers, and preserve source aspect ratios in img2img.
 
-[Installation](#installation) · [On-demand grids](#on-demand-grids) · [Img2img dimensions](#img2img-dimensions) · [Test grid API](#test-grid-api)
+[Installation](#installation) · [Secondary GPU](#secondary-gpu) · [On-demand grids](#on-demand-grids) · [Img2img dimensions](#img2img-dimensions) · [Test grid API](#test-grid-api)
+
+## Secondary GPU
+
+On Forge Neo builds that include upstream fixes #1743 and #1744, open **Settings → Forge Neo Toolkit GPU** and enable **Automatically use a secondary GPU for Krea 2 and MOSS text encoders**. Apply settings. This is opt-in. Both GPUs must be visible to Forge at startup. Forge keeps its primary device for diffusion.
+
+- Toolkit checks available memory when a job starts. It chooses the eligible secondary CUDA device with the most free memory. The default minimum is 6 GiB. Forge may still offload part of the encoder to RAM.
+- Krea 2 and BF16 MOSS are eligible at all resolutions. Tensor-wise INT8 MOSS is eligible from 1,572,864 pixels (1024 × 1536 in either orientation). Turn off **Include INT8 MOSS** to keep it on the primary GPU. This threshold is based on tests with a 4060 Ti and 2080. Performance depends on hardware and the workload.
+- Other models keep their normal placement. Explicit text encoder placement, CPU text encoding and GPU-only launch flags take precedence. Switching devices can change pixels for a fixed seed.
+- For API jobs, set `forge_optimize_text_encoder_device` in `override_settings`. Optional controls are `neo_encoder_free_gib` and `neo_encoder_large_moss`. The next job reevaluates placement without reloading the diffusion checkpoint.
 
 ## X/Y/Z plot (Neo Toolkit)
 
@@ -80,7 +89,7 @@ Restart Forge Neo after installation. No additional packages or core edits are r
 
 ## Compatibility and testing
 
-Tested with Forge Neo `8b582a82` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
+Secondary GPU selection was tested with Forge Neo `1619d0db`. Earlier grid and sizing tools were tested with Forge Neo `8b582a82` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
 
 ## License
 
