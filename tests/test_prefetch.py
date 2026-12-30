@@ -198,3 +198,82 @@ class PrefetchTests(unittest.TestCase):
 
     def test_unrecognized_engine_never_uses_private_call(self):
         self.assertIsNone(self.api["isolated_qwen_call"](self.encoder))
+
+    def test_refill_at_one_third_and_skip_last_singleton(self):
+        refill = self.api["refill"]
+        self.p.n_iter = 25
+        self.assertEqual([i for _, i in refill(self.g, self.p, 12, 0)], list(range(1, 13)))
+        self.assertEqual(self.g._neo_end, 12)
+        self.p.iteration = 7
+        self.assertIsNone(refill(self.g, self.p, 12, 12))
+        self.p.iteration = 8
+        self.assertEqual([i for _, i in refill(self.g, self.p, 12, 12)], list(range(13, 21)))
+        self.p.iteration = 16
+        self.assertEqual([i for _, i in refill(self.g, self.p, 12, 20)], [21, 22, 23])
+
+    def test_worker_pauses_at_prompt_boundary(self):
+        pause = threading.Event()
+        pause.set()
+        self.g._neo_end = 9
+        pending = {i: ((str(i),), False, i) for i in (4, 5, 7)}
+        with patch.object(torch.cuda, "device", return_value=nullcontext()):
+            self.api["encode"](self.g, self.encoder, self.clip.load_device, pending, None, pause)
+        self.assertEqual(self.g._neo_end, 4)
+        self.encoder.assert_called_once_with(("4",))
+        self.assertEqual(self.g.remaining, 4)
+
+    def test_script_owned_group_retains_its_sources(self):
+        self.p.n_iter = 3
+        self.p.all_prompts = ["blue", "red", "green"]
+        self.proc.conditioning_batch = NS(group_size=lambda p: 3)
+        other = NS()
+        self.g.context = None
+        self.g.upcoming = iter([(other, 0)])
+        items = self.api["setup_wrapper"](lambda g, p: list(g.upcoming))(self.g, self.p)
+        self.assertEqual(items, [(other, 0)])
+
+    def test_hires_raw_cache_separates_direction_and_patch(self):
+        model = self.p.sd_model
+        self.clip.patches_uuid = "a"
+        model.current_lora_hash = "network"
+        model.get_learned_conditioning = self.encoder
+        proxy = self.api["HiresText"](model)
+        text = Ticket(["blue"])
+        first = proxy.get_learned_conditioning(text)
+        text.width = 1024
+        second = proxy.get_learned_conditioning(text)
+        self.assertTrue(torch.equal(first[0], second[0]))
+        self.assertIsNot(first[0], second[0])
+        self.encoder.assert_called_once()
+        self.clip.patches_uuid = "b"
+        proxy.get_learned_conditioning(text)
+        text.is_negative_prompt = True
+        proxy.get_learned_conditioning(text)
+        self.assertEqual(self.encoder.call_count, 3)
+
+    def test_hires_declines_different_prompt_and_restores_on_error(self):
+        p = self.p
+        p.enable_hr = True
+        p.hr_additional_modules = []
+        p.hr_checkpoint_info = p._conditioning_batch = None
+        p.prompts = ["a"]
+        p.hr_prompts = ["b"]
+        p.negative_prompts = p.hr_negative_prompts = [""]
+        p.extra_network_data = p.hr_extra_network_data = {}
+        setup = self.api["hires_wrapper"](lambda p: p._conditioning_batch)
+        self.assertIsNone(setup(p))
+        p.hr_prompts = p.prompts
+        self.clip.object_patches = self.clip.weight_wrapper_patches = {}
+        p.sd_model.ini_latent = None
+        p.sd_model.ref_latents = []
+        p.sd_model.text_processing_engine_qwen = self.weighted_engine()
+        args = self.api["dynamic_args"]
+        args.is_referencing = False
+        args.ref_latents = []
+        with patch.dict(globals(), dynamic_args=args):
+            self.assertIsInstance(setup(p), self.api["HiresText"])
+            with self.assertRaises(ValueError):
+                self.api["hires_wrapper"](Mock(side_effect=ValueError))(p)
+            self.assertIsNone(p._conditioning_batch)
+            args.ref_latents = [object()]
+            self.assertIsNone(setup(p))

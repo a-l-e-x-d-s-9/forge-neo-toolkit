@@ -16,6 +16,9 @@ OPTION = "forge_optimize_text_encoder_device"
 MIN_FREE = "neo_encoder_free_gib"
 LARGE = "neo_encoder_large_moss"
 BACKGROUND = "neo_background_encoding"
+ADAPTIVE = "neo_adaptive_prefetch"
+HIRES = "neo_hires_text"
+ANIMA = "neo_anima_async_vae"
 PIXELS = 1024 * 1536
 GIB = 1024**3
 
@@ -55,8 +58,31 @@ def register_settings():
                 True, "Encode upcoming Krea 2 and MOSS prompts during sampling"
             ).info("Requires a separate CUDA text encoder and Batch Prompt Encoding above 1."),
         ),
+        (
+            ADAPTIVE,
+            shared.OptionInfo(
+                True, "Refill groups of upcoming prompts during sampling"
+            ).info("For multi-iteration Krea 2 and MOSS jobs with background encoding. Refill at one third of Batch Prompt Encoding."),
+        ),
+        (
+            HIRES,
+            shared.OptionInfo(
+                True, "Reuse matching Krea 2 and MOSS text features during Hires fix"
+            ).info("Only within one image batch using the same prompts, checkpoint and networks."),
+        ),
+        (
+            ANIMA,
+            shared.OptionInfo(
+                False, "Decode Anima images on a secondary GPU while sampling the next image"
+            ).info(
+                "Experimental FP16 VAE. Can change pixels for the same seed. Requires at least two "
+                "txt2img iterations, batch size 1 and a separate CUDA GPU with enough free memory."
+            ),
+        ),
     ):
-        if key == BACKGROUND and not hasattr(processing, "conditioning_batch"):
+        if key == ANIMA and not hasattr(processing, "batch_decoder"):
+            continue
+        if key in (BACKGROUND, ADAPTIVE, HIRES) and not hasattr(processing, "conditioning_batch"):
             continue
         info.section = section
         info.category_id = "sd"
@@ -203,7 +229,7 @@ def install():
                 type(shared.opts.data_labels[key].default),
                 shared.opts.data_labels[key].default,
             )
-            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND)
+            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND, ADAPTIVE, HIRES, ANIMA)
             if key in shared.opts.data_labels and key not in schema.model_fields
         }
         if fields:

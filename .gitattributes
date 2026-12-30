@@ -1,0 +1,2 @@
+# Preserve the Forge source line endings inside the patch on every checkout.
+compat/anima-batch-decoder.patch -text

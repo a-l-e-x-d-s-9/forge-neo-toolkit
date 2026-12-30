@@ -3,6 +3,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from functools import wraps
+from itertools import chain
+from threading import Event
 from types import FunctionType, SimpleNamespace
 
 import torch
@@ -91,25 +93,62 @@ def isolated_qwen_call(engine):
     return encode_weighted
 
 
+def refill(group, p, high, end):
+    """Preview a group at a time. Count future iterations, not unique strings."""
+    # Forge bypasses ConditioningBatch on a final singleton.
+    last = p.n_iter - 1 - int(p.n_iter % high == 1)
+    if end >= last or end - p.iteration > high // 3:
+        return None
+    start = max(end, p.iteration) + 1
+    stop = min(last, p.iteration + high)
+
+    def upcoming():
+        for index in range(start, stop + 1):
+            group._neo_index = index
+            yield p, index
+            group._neo_end = index
+    return upcoming()
+
+
 def setup_wrapper(original):
     @wraps(original)
     def setup(group, p):
         setattr(p, PENDING, None)
-        if getattr(group, "upcoming", None) is None:
+        fresh = group.upcoming is not None
+        if not fresh and not hasattr(group, "_neo_end"):
             return original(group, p)
         patcher = split_encoder(p)
-        if getattr(p, "is_xyz_pass", False):
+        if getattr(p, "is_xyz_pass", False) and fresh:
             group.upcoming = preview_jobs(group.upcoming)
         if patcher is None:
             return original(group, p)
 
-        # Forge applies the model/LoRA checks, expands schedules and runs the
-        # real prompt normally. Only its disposable preview calls are deferred.
-        # Only a multi-iteration txt2img object can carry a cache between
-        # windows. Grid cells and Replay jobs use different processing objects.
-        previous = vars(p).pop("_neo_window", None)
-        if previous and p.iteration and previous[0] == p.iteration and previous[1] == patcher.load_device:
+        # Only advance within a single txt2img job. Grid and Replay inputs
+        # belong to their scripts and must retain their native boundaries.
+        previous = vars(p).pop("_neo_window", None) if fresh else None
+        multi = getattr(p, "n_iter", 1) > 1
+        high = processing.conditioning_batch.group_size(p) if multi else 0
+        if fresh and previous and p.iteration and previous[0] == p.iteration and previous[1] == patcher.load_device:
             group._neo_previous = previous[2]
+        rolling = (multi and high > 1 and hasattr(p, "all_prompts")
+                   and not getattr(p, "is_xyz_pass", False)
+                   and getattr(shared.opts, "neo_adaptive_prefetch", True))
+        if rolling and fresh:
+            # Script-supplied groups can contain unrelated processing objects.
+            iterator = iter(group.upcoming)
+            first = next(iterator, None)
+            group.upcoming = chain((first,), iterator) if first is not None else iterator
+            rolling = first is not None and first[0] is p and first[1] == p.iteration + 1
+        if rolling:
+            prior = getattr(group, "_neo_previous", group)
+            end = getattr(prior, "_neo_end", p.iteration)
+            if prior is not group and prior.remaining < group.remaining // 2:
+                end = p.iteration
+            group._neo_end = end
+            group.upcoming = refill(group, p, high, end)
+            if not fresh and group.upcoming is None:
+                return original(group, p)
+
         pending = {}
         weighted_call = isolated_qwen_call(p.sd_model.text_processing_engine_qwen)
         group._neo_weighted = weighted_call is not None
@@ -119,8 +158,9 @@ def setup_wrapper(original):
         finally:
             del group._neo_requests, group._neo_weighted
             vars(group).pop("_neo_previous", None)
-        if getattr(p, "n_iter", 1) > 1 and group.context is not None:
-            following = p.iteration + processing.conditioning_batch.group_size(p)
+            vars(group).pop("_neo_index", None)
+        if multi and group.context is not None:
+            following = (p.iteration // high + 1) * high
             if following + 1 < p.n_iter:
                 p._neo_window = (following, patcher.load_device, group)
         if pending:
@@ -152,7 +192,7 @@ def conditioning_wrapper(original):
         if cached is not None:
             tensors, metadata = cached
             params.update(metadata)
-            return [value.to(device, copy=True) for value, device in tensors]
+            return [value if group.preparing else value.to(device, copy=True) for value, device in tensors]
         if requests is None or not group.preparing or not group.remaining:
             return original(group, texts)
         weighted = any(emphasis.uses_emphasis(line) for line in texts)
@@ -162,17 +202,22 @@ def conditioning_wrapper(original):
             # Match Forge's preview state for subsequent AND components.
             # Forge discards this state when previewing ends.
             params["Emphasis"] = "None"
-        requests[key] = (tuple(texts), weighted)
+        requests.setdefault(key, (tuple(texts), weighted, getattr(group, "_neo_index", None)))
         # The preview parser only indexes these values. Its temporary c/uc
         # objects are discarded by Forge and never passed to sampling.
         return [None] * len(texts)
     return conditioning
 
 
-def encode(group, engine, device, pending, weighted_call):
+def encode(group, engine, device, pending, weighted_call, pause):
     state = shared.state
     with torch.cuda.device(device), torch.inference_mode():
-        for key, (lines, weighted) in pending.items():
+        for position, (key, (lines, weighted, index)) in enumerate(pending.items()):
+            # Yield only between complete requests. Reparse the unconsumed
+            # window next pass, hitting the cache for finished components.
+            if position and index is not None and pause.is_set():
+                group._neo_end = index - 1
+                break
             if state.interrupted or state.stopping_generation or state.skipped or not group.remaining:
                 break
             values, metadata = weighted_call(lines) if weighted else (engine(lines), {})
@@ -205,16 +250,71 @@ def sample_wrapper(original):
             log.warning("Could not prepare secondary encoder", exc_info=True)
             return original(p, *args, **kwargs)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="prompt-prefetch") as pool:
+            pause = Event()
             work = pool.submit(encode, group, p.sd_model.text_processing_engine_qwen,
-                               patcher.load_device, pending, weighted_call)
+                               patcher.load_device, pending, weighted_call, pause)
             try:
                 return original(p, *args, **kwargs)
             finally:
                 try:
+                    if hasattr(group, "_neo_end"):
+                        pause.set()
                     work.result()
                 except Exception:
                     log.warning("Background encoding failed, using on-demand encoding", exc_info=True)
     return sample
+
+
+class HiresText:
+    """Reuse raw text features only within one pair of setup calls."""
+    preparing = False
+
+    def __init__(self, model):
+        self.model = model
+        self.cache = {}
+
+    def get_learned_conditioning(self, texts):
+        patcher = self.model.forge_objects.clip.patcher
+        params = dynamic_args.last_extra_generation_params
+        key = (patcher.patches_uuid, self.model.current_lora_hash, tuple(texts),
+               texts.is_negative_prompt, tuple(params.items()))
+        if key in self.cache:
+            tensors, metadata = self.cache[key]
+            params.update(metadata)
+            return [value.clone() for value in tensors]
+        values = self.model.get_learned_conditioning(texts)
+        if (len(self.cache) < 2 and isinstance(values, list) and all(torch.is_tensor(t) for t in values)
+                and sum(t.nbytes for t in values) <= 64 * 1024**2):
+            self.cache[key] = (values, params.copy())
+        return values
+
+
+def hires_wrapper(original):
+    @wraps(original)
+    def setup(p):
+        if (not p.enable_hr or p.is_hr_pass or p.hr_checkpoint_info or p.refiner_checkpoint_info
+                or getattr(p, "txt2img_upscale", False)
+                or (p.hr_additional_modules and "Use same choices" not in p.hr_additional_modules)
+                or p._conditioning_batch is not None or not getattr(shared.opts, "neo_hires_text", True)
+                or p.extra_network_data != p.hr_extra_network_data
+                or p.prompts != p.hr_prompts or p.negative_prompts != p.hr_negative_prompts):
+            return original(p)
+        model = p.sd_model
+        kind = type(model).__name__
+        if not ((kind == "Krea2" and not shared.opts.krea2_do_reference)
+                or (kind == "MOSSImage" and shared.opts.moss_do_reference == "Disable")):
+            return original(p)
+        patcher = model.forge_objects.clip.patcher
+        if (patcher.object_patches or patcher.weight_wrapper_patches or model.ref_latents
+                or model.ini_latent is not None or dynamic_args.is_referencing or dynamic_args.ref_latents
+                or isolated_qwen_call(model.text_processing_engine_qwen) is None):
+            return original(p)
+        p._conditioning_batch = HiresText(model)
+        try:
+            return original(p)
+        finally:
+            p._conditioning_batch = None
+    return setup
 
 
 def install():
@@ -223,6 +323,7 @@ def install():
         return
     hooks = ((batch, "setup_conds", setup_wrapper),
              (batch, "get_learned_conditioning", conditioning_wrapper),
+             (processing.StableDiffusionProcessingTxt2Img, "setup_conds", hires_wrapper),
              (processing.StableDiffusionProcessingTxt2Img, "sample", sample_wrapper))
     if not all(hasattr(cls, name) for cls, name, _ in hooks):
         return

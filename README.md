@@ -13,15 +13,36 @@ On Forge Neo builds that include upstream fixes #1743 and #1744, open **Settings
 - Other models keep their normal placement. Explicit text encoder placement, CPU text encoding and GPU-only launch flags take precedence. Switching devices can change pixels for a fixed seed.
 - For API jobs, set `forge_optimize_text_encoder_device` in `override_settings`. Optional controls are `neo_encoder_free_gib` and `neo_encoder_large_moss`. The next job reevaluates placement without reloading the diffusion checkpoint.
 
+### Anima asynchronous VAE (experimental)
+
+On a Forge build with the local `modules.processing.batch_decoder` hook, enable **Decode Anima images on a secondary GPU while sampling the next image** under **Settings → Forge Neo Toolkit GPU**. This setting is independent of automatic text encoder placement. For an API job use `neo_anima_async_vae` in `override_settings`. Stock builds without the hook hide this setting.
+
+The optional [Forge core patch](compat/anima-batch-decoder.patch) targets Forge Neo `137a0bb8`. It keeps Forge’s own image processing and save callbacks on the generation thread. On that revision, with Toolkit installed in `extensions/forge-neo-toolkit`, run these commands from the Forge root if the hook is missing, then restart Forge.
+
+```sh
+git apply --check extensions/forge-neo-toolkit/compat/anima-batch-decoder.patch &&
+git apply extensions/forge-neo-toolkit/compat/anima-batch-decoder.patch
+```
+
+Use Anima txt2img with batch size 1, at least two iterations and Full VAE decoding. Toolkit places a private FP16 copy of the Wan VAE on the free secondary CUDA device with the most memory. The minimum free memory setting also applies here. **FP16 can change pixels for the same seed.** Disable the setting to reproduce normal Forge output.
+
+One decode can overlap the next sampling pass. Forge runs postprocessing and saving in order on the generation thread and drains the last image before building the grid. Postprocessing can therefore run one iteration later. Disable this option for extensions that need their postprocessing to finish before the next sample starts. Hires fix, active ADetailer, X/Y/Z cells, tiled decoding and explicit VAE placement use the normal path. If secondary decoding fails, Forge retries that latent normally and uses the normal decoder for the rest of the job.
+
 ### Background prompt encoding
 
 On Forge Neo builds with Batched Conditioning (tested on `137a0bb8`), set **Settings → Optimizations → Batch Prompt Encoding** above 1. Toolkit enables **Encode upcoming Krea 2 and MOSS prompts during sampling** by default when the text encoder and diffusion model are on different CUDA devices. Disable it under **Forge Neo Toolkit GPU** or set `neo_background_encoding` to false for a job. The group size is controlled by `deferred_sampling_group_size`.
 
-Forge parses the real and upcoming prompts. Toolkit schedules eligible text encoding during the first sampling pass of a group. It waits for the worker before processing the next image. Compatible multi-iteration jobs can reuse the bounded CPU cache across windows when at least half the budget remains. Changing the encoder or LoRA context invalidates reuse. Grid scripts with a `preview_prompt_prefetch` hook can predict seeded prompt variations on a copy.
+Forge parses both current and upcoming prompts. For multi-iteration txt2img jobs, **Refill groups of upcoming prompts during sampling** uses the Batch Prompt Encoding value as its target. With a target of 12, the worker prepares up to 12 future iterations. When four or fewer remain, it refills toward 12. The worker finishes its current request when sampling ends, so Forge can safely change model state before the next iteration. The Qwen engines still encode individual lines within each group. Set `neo_adaptive_prefetch` to false to restore the original fixed groups.
+
+Forge validates the encoder and LoRA context before cache reuse. The byte budget stays bounded. Grid and Replay jobs retain their script-defined groups. Grid scripts with a `preview_prompt_prefetch` hook can predict seeded prompt variations on a copy.
 
 Toolkit can also prepare text containing emphasis syntax such as `(blue:1.3)` and `[flowers]` on the secondary GPU. The supported Krea 2 and MOSS Qwen engines receive the original text and keep their native behavior with numerical weights disabled. Toolkit isolates the encoder's metadata during preview and restores `Emphasis: None` when Forge actually uses the cached result. Unrecognized encoder implementations keep weighted prompts on the main thread.
 
-Single-GPU jobs, reference conditioning, Hires fix, refiners and unsupported models use Forge's normal encoding path. A failed speculative request falls back to encoding when the real prompt is needed.
+Single-GPU jobs, reference conditioning, Hires fix, refiners and unsupported models skip background encoding. A failed speculative request falls back to encoding when the real prompt is needed.
+
+### Hires fix
+
+**Reuse matching Krea 2 and MOSS text features during Hires fix** is independent of secondary GPU placement. Both passes still use Forge’s prompt parser and schedules. Within one batch, matching text can reuse raw Qwen features when the prompts, networks and checkpoint agree. References, refiners and custom second-pass modules bypass reuse. Set `neo_hires_text` to false to disable it. Both new options default to enabled under **Settings → Forge Neo Toolkit GPU**.
 
 ## X/Y/Z plot (Neo Toolkit)
 
