@@ -15,6 +15,7 @@ logger = logging.getLogger("forge-neo-toolkit")
 OPTION = "forge_optimize_text_encoder_device"
 MIN_FREE = "neo_encoder_free_gib"
 LARGE = "neo_encoder_large_moss"
+BACKGROUND = "neo_background_encoding"
 PIXELS = 1024 * 1536
 GIB = 1024**3
 
@@ -48,7 +49,15 @@ def register_settings():
                 "Uses total image area. Changing encoder devices can change results for the same seed."
             ),
         ),
+        (
+            BACKGROUND,
+            shared.OptionInfo(
+                True, "Encode upcoming Krea 2 and MOSS prompts during sampling"
+            ).info("Requires a separate CUDA text encoder and Batch Prompt Encoding above 1."),
+        ),
     ):
+        if key == BACKGROUND and not hasattr(processing, "conditioning_batch"):
+            continue
         info.section = section
         info.category_id = "sd"
         shared.opts.add_option(key, info)
@@ -194,8 +203,8 @@ def install():
                 type(shared.opts.data_labels[key].default),
                 shared.opts.data_labels[key].default,
             )
-            for key in (OPTION, MIN_FREE, LARGE)
-            if key not in schema.model_fields
+            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND)
+            if key in shared.opts.data_labels and key not in schema.model_fields
         }
         if fields:
             extended = create_model("ToolkitOptions", __base__=schema, **fields)

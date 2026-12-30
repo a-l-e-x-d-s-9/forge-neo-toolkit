@@ -13,6 +13,16 @@ On Forge Neo builds that include upstream fixes #1743 and #1744, open **Settings
 - Other models keep their normal placement. Explicit text encoder placement, CPU text encoding and GPU-only launch flags take precedence. Switching devices can change pixels for a fixed seed.
 - For API jobs, set `forge_optimize_text_encoder_device` in `override_settings`. Optional controls are `neo_encoder_free_gib` and `neo_encoder_large_moss`. The next job reevaluates placement without reloading the diffusion checkpoint.
 
+### Background prompt encoding
+
+On Forge Neo builds with Batched Conditioning (tested on `137a0bb8`), set **Settings → Optimizations → Batch Prompt Encoding** above 1. Toolkit enables **Encode upcoming Krea 2 and MOSS prompts during sampling** by default when the text encoder and diffusion model are on different CUDA devices. Disable it under **Forge Neo Toolkit GPU** or set `neo_background_encoding` to false for a job. The group size is controlled by `deferred_sampling_group_size`.
+
+Forge parses the real and upcoming prompts. Toolkit schedules eligible text encoding during the first sampling pass of a group. It waits for the worker before processing the next image. Compatible multi-iteration jobs can reuse the bounded CPU cache across windows when at least half the budget remains. Changing the encoder or LoRA context invalidates reuse. Grid scripts with a `preview_prompt_prefetch` hook can predict seeded prompt variations on a copy.
+
+Toolkit can also prepare text containing emphasis syntax such as `(blue:1.3)` and `[flowers]` on the secondary GPU. The supported Krea 2 and MOSS Qwen engines receive the original text and keep their native behavior with numerical weights disabled. Toolkit isolates the encoder's metadata during preview and restores `Emphasis: None` when Forge actually uses the cached result. Unrecognized encoder implementations keep weighted prompts on the main thread.
+
+Single-GPU jobs, reference conditioning, Hires fix, refiners and unsupported models use Forge's normal encoding path. A failed speculative request falls back to encoding when the real prompt is needed.
+
 ## X/Y/Z plot (Neo Toolkit)
 
 Use this plot to follow a row across a wide comparison grid. The example below uses solid colors as image placeholders. Row 2 shows how adjacent LoRA tags wrap onto separate lines. The numbers repeat between columns 1 and 2, then 3 and 4.
