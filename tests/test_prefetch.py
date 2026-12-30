@@ -56,6 +56,75 @@ class PrefetchTests(unittest.TestCase):
         with patch.object(torch.cuda, "device", return_value=nullcontext()):
             return self.api["sample_wrapper"](fn)(self.p)
 
+    def test_grid_embeddings_only_cross_compatible_diffusion_rows(self):
+        self.p.sd_model.forge_objects_original = self.p.sd_model.forge_objects
+        self.p.extra_network_data = {"lora": ["B"]}
+        self.clip.patches, self.clip.object_patches, self.clip.weight_wrapper_patches = {}, {}, {}
+        previous = NS(context=("clip", "A", {"lora": ["A"]}, *range(8)), cache={"key": 1},
+                      remaining=4, _neo_encoder=self.clip, _neo_has_cache=True)
+        for case in ("valid", "different clip", "changed options", "disabled", "patched",
+                     "other network", "different UUID", "exhausted", "unknown context"):
+            with self.subTest(case=case):
+                context = ["clip", "B", self.p.extra_network_data, *range(8)]
+                if case == "changed options":
+                    context[4] = 100
+                if case == "different UUID":
+                    context[0] = "new"
+                if case == "unknown context":
+                    context.append(3)
+                current = NS(context=tuple(context), remaining=8, cache={})
+                self.shared.opts.neo_grid_text = case != "disabled"
+                self.clip.patches = {"te": True} if case == "patched" else {}
+                self.p.extra_network_data = {"other": []} if case == "other network" else {"lora": ["B"]}
+                previous.remaining = 0 if case == "exhausted" else 4
+                groups = self.api["grid_groups"](lambda: [(1, previous), (2, current)])
+                list(groups())
+                encoder = NS() if case == "different clip" else self.clip
+                self.api["grid_encoder"](current, self.p, encoder)
+                self.api["inherit_grid_cache"](current)
+                self.assertEqual(current.cache is previous.cache, case == "valid")
+                self.assertEqual(current.remaining, 4 if case == "valid" else 8)
+                self.assertEqual(getattr(current, "_neo_has_cache", False), case == "valid")
+                isolated = NS()
+                list(self.api["grid_groups"](lambda: [(3, isolated)])())
+                self.assertFalse(hasattr(isolated, "_neo_row"))
+
+    def test_resident_transition_and_fallback(self):
+        device = torch.device("cuda:0")
+        model = NS(model_lowvram=False, current_weight_patches_uuid="prev",
+                   parameters=lambda: iter([NS(device=device)]))
+        unet = NS(model=model, load_device=device, patches_uuid="next", unpatch_model=Mock(),
+                  backup={"weight": 1}, patches={"weight": 2}, pinned=set(), object_patches={},
+                  object_patches_backup={}, weight_inplace_update=False, weight_wrapper_patches={},
+                  model_size=lambda: 100, loaded_size=lambda: 100, offload_device=torch.device("cpu"))
+        self.p.sd_model.forge_objects.unet = unet
+        self.p.is_xyz_pass, self.p.extra_network_data = True, {"lora": [1]}
+        self.shared.opts.forge_unet_storage_dtype = "float8-e4m3fn"
+        native = Mock(return_value="loaded")
+        load = self.api["resident_load"](native)
+        run = self.api["grid_sampling"](lambda p: load(unet, device, 20))
+        self.assertEqual(run(self.p), "loaded")
+        unet.unpatch_model.assert_called_once_with(None, unpatch_weights=True)
+        native.assert_called_with(unet, device, 120, force_patch_weights=False)
+        unet.unpatch_model.reset_mock()
+        self.shared.opts.neo_grid_resident = True
+        for obj, name, value in (
+            (unet, "backup", {"other": 1}), (unet, "patches_uuid", "prev"),
+            (model, "model_lowvram", True), (unet, "pinned", {"weight"}),
+            (unet, "loaded_size", lambda: 10), (unet, "weight_wrapper_patches", {"a": 1}),
+            (self.p, "is_xyz_pass", False), (self.shared.opts, "neo_grid_resident", False),
+            (self.shared.opts, "forge_unet_storage_dtype", "Automatic"),
+        ):
+            with self.subTest(option=name), patch.object(obj, name, value):
+                run(self.p)
+                unet.unpatch_model.assert_not_called()
+                native.assert_called_with(unet, device, 20, force_patch_weights=False)
+        with self.assertRaises(InterruptedError):
+            self.api["grid_sampling"](Mock(side_effect=InterruptedError))(self.p)
+        self.assertIsNone(self.api["ACTIVE_GRID"].get())
+        load(unet, device, 20)
+        unet.unpatch_model.assert_not_called()
+
     def test_only_discard_older_batches_when_requested(self):
         sample = self.api["sample_wrapper"](lambda p: list(p.latents_after_sampling))
         self.p.latents_after_sampling = [1, 2]

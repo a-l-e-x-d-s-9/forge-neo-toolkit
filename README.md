@@ -42,6 +42,15 @@ Toolkit can also prepare text containing emphasis syntax such as `(blue:1.3)` an
 
 Single-GPU jobs, reference conditioning, Hires fix, refiners and unsupported models skip background encoding. A failed speculative request falls back to encoding when the real prompt is needed.
 
+### Krea 2 LoRA grids
+
+Two options under **Settings → Forge Neo Toolkit GPU** default to on for compatible X/Y/Z plots. Each can be disabled independently in the UI or via API overrides.
+
+- **Keep unchanged Krea 2 layers on the GPU between grid rows** (`neo_grid_resident`) applies to fully loaded CUDA models using `float8-e4m3fn`. When the next LoRA combination targets the same weights, Forge restores those weights from its original CPU backups and applies the new combination. Other layers stay on the GPU. Partial loads, changes in the target weights and on-the-fly LoRAs use the standard loader.
+- **Reuse matching Krea 2 text embeddings between grid rows** (`neo_grid_text`) requires background encoding and grouped prompts. Set `deferred_sampling_group_size` to the row width for seed columns. Only matching prompt inputs from the same plot and unchanged text encoder can reuse embeddings. Changes to diffusion-only LoRAs are allowed. A LoRA that patches the text encoder disables this reuse. The cache shares Forge’s existing memory budget and ends with the plot.
+
+Tested with Forge Neo `f8fb5427`. Both options work independently of cell batching.
+
 ### Hires fix
 
 **Reuse matching Krea 2 and MOSS text features during Hires fix** is independent of secondary GPU placement. Both passes still use Forge’s prompt parser and schedules. Within one batch, matching text can reuse raw Qwen features when the prompts, networks and checkpoint agree. References, refiners and custom second-pass modules bypass reuse. Set `neo_hires_text` to false to disable it. Both new options default to enabled under **Settings → Forge Neo Toolkit GPU**.

@@ -1,6 +1,7 @@
 """Overlap Forge's speculative conditioning with sampling on a second GPU."""
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from copy import copy
 from functools import wraps
 from itertools import chain
@@ -18,6 +19,88 @@ log = logging.getLogger("forge-neo-toolkit")
 OPTION = "neo_background_encoding"
 PENDING = "_neo_pending_encoding"
 CACHE = object()
+ACTIVE_GRID = ContextVar("neo_krea_grid", default=None)
+
+
+def grid_groups(original):
+    """Keep just one bounded cache within a single call to grouped_jobs."""
+    @wraps(original)
+    def grouped(*args, **kwargs):
+        previous = None
+        for entry, group in original(*args, **kwargs):
+            if group is not None and group is not previous:
+                if previous is not None and getattr(previous, "_neo_encoder", None) is not None:
+                    group._neo_row = (previous._neo_encoder, previous.context, previous.cache,
+                                      previous.remaining, getattr(previous, "_neo_has_cache", False))
+            previous = group
+            yield entry, group
+    return grouped
+
+
+def grid_encoder(group, p, patcher):
+    if (patcher is None or type(p.sd_model).__name__ != "Krea2"
+            or not getattr(shared.opts, "neo_grid_text", True)
+            or patcher is not p.sd_model.forge_objects_original.clip.patcher
+            or patcher.patches or patcher.object_patches or patcher.weight_wrapper_patches
+            or set(p.extra_network_data or {}) - {"lora"}):
+        vars(group).pop("_neo_row", None)
+        return
+    group._neo_encoder = patcher
+
+
+def inherit_grid_cache(group):
+    prior = vars(group).pop("_neo_row", None)
+    if prior is None:
+        return
+    encoder, context, cache, remaining, background = prior
+    current = group.context
+    # Forge includes the diffusion LoRA hash and network arguments at offsets
+    # 1 and 2. Only ignore those fields for the same untouched text encoder.
+    if (encoder is getattr(group, "_neo_encoder", None) and context and current
+            and len(context) == len(current) == 11 and context[0] == current[0]
+            and context[3:] == current[3:] and not group.cache and 0 < remaining <= group.remaining):
+        group.cache, group.remaining = cache, remaining
+        group._neo_has_cache = background
+
+
+def grid_sampling(original):
+    @wraps(original)
+    def sample(p, *args, **kwargs):
+        if not (getattr(p, "is_xyz_pass", False) and type(p.sd_model).__name__ == "Krea2"
+                and getattr(shared.opts, "neo_grid_resident", True)
+                and shared.opts.forge_unet_storage_dtype == "float8-e4m3fn"
+                and not p.enable_hr and not p.refiner_checkpoint_info
+                and set(p.extra_network_data or {}) == {"lora"}):
+            return original(p, *args, **kwargs)
+        token = ACTIVE_GRID.set(p.sd_model.forge_objects.unet.model)
+        try:
+            return original(p, *args, **kwargs)
+        finally:
+            ACTIVE_GRID.reset(token)
+    return sample
+
+
+def resident_load(original):
+    @wraps(original)
+    def load(patcher, device_to, extra_memory=0, force_patch_weights=False):
+        model = ACTIVE_GRID.get()
+        if (model is not None and model is patcher.model and device_to.type == "cuda"
+                and device_to == patcher.load_device and not force_patch_weights and extra_memory > 0
+                and next(model.parameters()).device == device_to
+                and not model.model_lowvram and model.current_weight_patches_uuid is not None
+                and model.current_weight_patches_uuid != patcher.patches_uuid
+                and patcher.loaded_size() == patcher.model_size()
+                and patcher.patches and patcher.backup.keys() == patcher.patches.keys()
+                and not patcher.weight_wrapper_patches and not patcher.object_patches
+                and not patcher.object_patches_backup and not patcher.weight_inplace_update
+                and not patcher.pinned and patcher.offload_device.type == "cpu"):
+            # Restore the original patched tensors from Forge's CPU backup.
+            # None leaves all other layers where they are. The native loader
+            # will reapply the new LoRAs and handle failures as usual.
+            extra_memory += patcher.loaded_size()
+            patcher.unpatch_model(None, unpatch_weights=True)
+        return original(patcher, device_to, extra_memory, force_patch_weights=force_patch_weights)
+    return load
 
 
 def split_encoder(p):
@@ -120,6 +203,7 @@ def setup_wrapper(original):
         patcher = split_encoder(p)
         if getattr(p, "is_xyz_pass", False) and fresh:
             group.upcoming = preview_jobs(group.upcoming)
+            grid_encoder(group, p, patcher)
         if patcher is None:
             return original(group, p)
 
@@ -172,6 +256,7 @@ def setup_wrapper(original):
 def conditioning_wrapper(original):
     @wraps(original)
     def conditioning(group, texts):
+        inherit_grid_cache(group)
         requests = getattr(group, "_neo_requests", None)
         if requests is None and not getattr(group, "_neo_has_cache", False):
             return original(group, texts)
@@ -328,9 +413,17 @@ def install():
     hooks = ((batch, "setup_conds", setup_wrapper),
              (batch, "get_learned_conditioning", conditioning_wrapper),
              (processing.StableDiffusionProcessingTxt2Img, "setup_conds", hires_wrapper),
-             (processing.StableDiffusionProcessingTxt2Img, "sample", sample_wrapper))
+             (processing.StableDiffusionProcessingTxt2Img, "sample", lambda fn: grid_sampling(sample_wrapper(fn))))
     if not all(hasattr(cls, name) for cls, name, _ in hooks):
         return
+    if hasattr(processing.conditioning_batch, "grouped_jobs"):
+        hooks += ((processing.conditioning_batch, "grouped_jobs", grid_groups),)
+    try:
+        from backend.patcher.base import ModelPatcher
+    except ImportError:
+        ModelPatcher = None
+    if hasattr(ModelPatcher, "partially_load"):
+        hooks += ((ModelPatcher, "partially_load", resident_load),)
     for cls, name, wrap in hooks:
         if patches.original(__file__, cls, name) is None:
             patches.patch(__file__, cls, name, wrap(getattr(cls, name)))

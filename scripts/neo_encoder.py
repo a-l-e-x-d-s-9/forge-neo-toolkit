@@ -18,6 +18,8 @@ LARGE = "neo_encoder_large_moss"
 BACKGROUND = "neo_background_encoding"
 ADAPTIVE = "neo_adaptive_prefetch"
 HIRES = "neo_hires_text"
+RESIDENT = "neo_grid_resident"
+GRID_TEXT = "neo_grid_text"
 LIMIT = "neo_limit_latent_history"
 KEEP = "neo_keep_anima_vae"
 ANIMA = "neo_anima_async_vae"
@@ -67,6 +69,18 @@ def register_settings():
             ).info("For multi-iteration Krea 2 and MOSS jobs with background encoding. Refill at one third of Batch Prompt Encoding."),
         ),
         (
+            RESIDENT,
+            shared.OptionInfo(True, "Keep unchanged Krea 2 layers on the GPU between grid rows").info(
+                "For fully loaded FP8 models when the same diffusion weights are patched again."
+            ),
+        ),
+        (
+            GRID_TEXT,
+            shared.OptionInfo(True, "Reuse matching Krea 2 text embeddings between grid rows").info(
+                "Requires background encoding and an unchanged, unpatched text encoder."
+            ),
+        ),
+        (
             HIRES,
             shared.OptionInfo(
                 True, "Reuse matching Krea 2 and MOSS text features during Hires fix"
@@ -96,7 +110,7 @@ def register_settings():
     ):
         if key in (ANIMA, KEEP) and not hasattr(processing, "batch_decoder"):
             continue
-        if key in (BACKGROUND, ADAPTIVE, HIRES, LIMIT) and not hasattr(processing, "conditioning_batch"):
+        if key in (BACKGROUND, ADAPTIVE, HIRES, LIMIT, GRID_TEXT, RESIDENT) and not hasattr(processing, "conditioning_batch"):
             continue
         info.section = section
         info.category_id = "sd"
@@ -243,7 +257,7 @@ def install():
                 type(shared.opts.data_labels[key].default),
                 shared.opts.data_labels[key].default,
             )
-            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND, ADAPTIVE, HIRES, ANIMA, KEEP, LIMIT)
+            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND, ADAPTIVE, HIRES, ANIMA, KEEP, LIMIT, GRID_TEXT, RESIDENT)
             if key in shared.opts.data_labels and key not in schema.model_fields
         }
         if fields:
