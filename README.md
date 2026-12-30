@@ -28,6 +28,8 @@ Use Anima txt2img with batch size 1, at least two iterations and Full VAE decodi
 
 One decode can overlap the next sampling pass. Forge runs postprocessing and saving in order on the generation thread and drains the last image before building the grid. Postprocessing can therefore run one iteration later. Disable this option for extensions that need their postprocessing to finish before the next sample starts. Hires fix, active ADetailer, X/Y/Z cells, tiled decoding and explicit VAE placement use the normal path. If secondary decoding fails, Forge retries that latent normally and uses the normal decoder for the rest of the job.
 
+For repeated jobs, enable **Reuse the secondary Anima decoder across compatible jobs** or set `neo_keep_anima_vae` in `override_settings`. The default is off. This requires asynchronous decoding and keeps one private decoder in GPU memory between jobs (about 242 MiB for the tested Wan VAE). It saves the cost of copying the decoder on subsequent jobs. Toolkit checks free memory again for each job and discards the copy on model unload, script unload, incompatible generation, interruption or decoding failure.
+
 ### Background prompt encoding
 
 On Forge Neo builds with Batched Conditioning (tested on `137a0bb8`), set **Settings → Optimizations → Batch Prompt Encoding** above 1. Toolkit enables **Encode upcoming Krea 2 and MOSS prompts during sampling** by default when the text encoder and diffusion model are on different CUDA devices. Disable it under **Forge Neo Toolkit GPU** or set `neo_background_encoding` to false for a job. The group size is controlled by `deferred_sampling_group_size`.
@@ -43,6 +45,12 @@ Single-GPU jobs, reference conditioning, Hires fix, refiners and unsupported mod
 ### Hires fix
 
 **Reuse matching Krea 2 and MOSS text features during Hires fix** is independent of secondary GPU placement. Both passes still use Forge’s prompt parser and schedules. Within one batch, matching text can reuse raw Qwen features when the prompts, networks and checkpoint agree. References, refiners and custom second-pass modules bypass reuse. Set `neo_hires_text` to false to disable it. Both new options default to enabled under **Settings → Forge Neo Toolkit GPU**.
+
+## Long txt2img jobs
+
+**Keep only the latest txt2img batch of latents** lets Forge release older sampling tensors as the job progresses. All generated images remain available for saving and grids. This setting defaults to off for compatibility with scripts that read the full `latents_after_sampling` history. It requires Forge Neo with Batched Conditioning.
+
+API clients can set `neo_limit_latent_history` to `true` and `live_previews_enable` to `false` in `override_settings`. Use `override_settings_restore_afterwards: true` to restore interactive settings after the job. Check `/sdapi/v1/options` for supported keys first.
 
 ## X/Y/Z plot (Neo Toolkit)
 

@@ -65,6 +65,35 @@ class AnimaTests(unittest.TestCase):
         devices.start()
         self.addCleanup(devices.stop)
 
+    def decode_job(self):
+        with self.api["Pipeline"](self.vae, self.pipe.device) as pipe:
+            pipe.decode = lambda x: "decoded"
+            pipe.submit(self.p, 0, self.x, Mock())
+            return pipe.model
+
+    def test_cache_requires_opt_in_and_matching_source_and_patches(self):
+        self.decode_job()
+        self.assertFalse(self.api["_cache"])
+        self.opts.neo_keep_anima_vae = True
+        first = self.decode_job()
+        self.assertIs(first, self.decode_job())
+        self.vae.patcher.patches_uuid = "new"
+        second = self.decode_job()
+        self.assertIsNot(first, second)
+        self.vae.first_stage_model = type(self.vae.first_stage_model)()
+        self.assertIsNot(second, self.decode_job())
+        self.opts.neo_keep_anima_vae = False
+        self.decode_job()
+        self.assertFalse(self.api["_cache"])
+
+    def test_interrupt_drops_cached_model(self):
+        self.opts.neo_keep_anima_vae = True
+        self.decode_job()
+        with self.pipe:
+            self.assertIsNotNone(self.pipe.model)
+            self.state.interrupted = True
+        self.assertFalse(self.api["_cache"])
+
     def test_eligibility_and_placement(self):
         eligible = self.api["eligible"]
         self.assertTrue(eligible(self.p))
@@ -103,6 +132,7 @@ class AnimaTests(unittest.TestCase):
         self.assertIsNone(pipe.model)
 
     def test_failure_retries_latent_and_disables_worker(self):
+        self.opts.neo_keep_anima_vae = True
         finish = Mock()
         with self.assertLogs("forge-neo-toolkit", level="WARNING"), self.pipe as pipe:
             pipe.decode = Mock(side_effect=RuntimeError("oom"))
@@ -110,6 +140,7 @@ class AnimaTests(unittest.TestCase):
             pipe.submit(self.p, 1, self.x, finish)
             self.assertTrue(pipe.disabled)
             pipe.decode.assert_called_once()
+        self.assertFalse(self.api["_cache"])
         self.assertEqual(finish.call_count, 2)
         self.assertIs(finish.call_args_list[0].args[2], self.x)
         self.assertFalse(finish.call_args_list[0].kwargs["advance"])

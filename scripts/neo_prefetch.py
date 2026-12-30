@@ -237,6 +237,10 @@ def encode(group, engine, device, pending, weighted_call, pause):
 def sample_wrapper(original):
     @wraps(original)
     def sample(p, *args, **kwargs):
+        if p.iteration and getattr(shared.opts, "neo_limit_latent_history", False):
+            history = getattr(p, "latents_after_sampling", None)
+            if isinstance(history, list):
+                history.clear()
         task = vars(p).pop(PENDING, None)
         if not task or task[0] != p.iteration:
             return original(p, *args, **kwargs)

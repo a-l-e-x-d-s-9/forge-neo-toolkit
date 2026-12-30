@@ -4,6 +4,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy, deepcopy
 from functools import wraps
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -13,6 +14,16 @@ from modules import patches, processing, script_callbacks, shared
 log = logging.getLogger("forge-neo-toolkit")
 OPTION = "neo_anima_async_vae"
 GIB = 1024**3
+# Forge serializes generation. A worker owns its decoder exclusively until shutdown.
+_cache = WeakKeyDictionary()
+
+
+def reuse_enabled():
+    return getattr(shared.opts, OPTION, False) and getattr(shared.opts, "neo_keep_anima_vae", False)
+
+
+def decoder_key(vae, device):
+    return device, getattr(vae.patcher, "patches_uuid", None)
 
 
 def eligible(p):
@@ -88,11 +99,19 @@ class Pipeline:
         self.disabled = False
 
     def __enter__(self):
+        self.source = self.vae.first_stage_model
+        self.key = decoder_key(self.vae, self.device)
+        cached = _cache.pop(self.source, None) if reuse_enabled() else None
+        _cache.clear()
+        if cached and cached[0] == self.key:
+            self.model = cached[1]
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        clean = False
         try:
             self.flush()
+            clean = exc_type is None
         except Exception:
             if exc is None:
                 raise
@@ -100,6 +119,14 @@ class Pipeline:
         finally:
             if self.pool is not None:
                 self.pool.shutdown(wait=True)
+            if (
+                clean and not self.disabled and self.model is not None and reuse_enabled()
+                and not shared.state.interrupted and not shared.state.skipped
+                and self.source is self.vae.first_stage_model
+                and self.key == decoder_key(self.vae, self.device)
+            ):
+                _cache.clear()
+                _cache[self.source] = (self.key, self.model)
             self.model = None
 
     def decode(self, latent):
@@ -150,7 +177,8 @@ class Pipeline:
         try:
             if self.pool is None:
                 # Never move Forge's live model or use its global loader from the worker.
-                self.model = deepcopy(self.vae.first_stage_model).to(self.device, dtype=torch.float16)
+                if self.model is None:
+                    self.model = deepcopy(self.source).to(self.device, dtype=torch.float16)
                 self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anima-vae")
                 log.info("Anima asynchronous FP16 VAE on %s", self.device)
             batch = copy(p)
@@ -180,10 +208,24 @@ def install():
                     return Pipeline(p.sd_model.forge_objects.vae, device)
         except Exception:
             log.warning("Cannot select a secondary Anima decoder", exc_info=True)
+        _cache.clear()
         return original(p)
 
+    unload = mm.unload_all_models
+
+    @wraps(unload)
+    def release():
+        _cache.clear()
+        return unload()
+
+    def uninstall():
+        _cache.clear()
+        patches.undo(__file__, mm, "unload_all_models")
+        patches.undo(__file__, processing, name)
+
+    patches.patch(__file__, mm, "unload_all_models", release)
     patches.patch(__file__, processing, name, select)
-    script_callbacks.on_script_unloaded(lambda: patches.undo(__file__, processing, name))
+    script_callbacks.on_script_unloaded(uninstall)
 
 
 install()

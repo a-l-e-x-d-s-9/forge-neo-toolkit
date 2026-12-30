@@ -18,6 +18,8 @@ LARGE = "neo_encoder_large_moss"
 BACKGROUND = "neo_background_encoding"
 ADAPTIVE = "neo_adaptive_prefetch"
 HIRES = "neo_hires_text"
+LIMIT = "neo_limit_latent_history"
+KEEP = "neo_keep_anima_vae"
 ANIMA = "neo_anima_async_vae"
 PIXELS = 1024 * 1536
 GIB = 1024**3
@@ -71,6 +73,12 @@ def register_settings():
             ).info("Only within one image batch using the same prompts, checkpoint and networks."),
         ),
         (
+            LIMIT,
+            shared.OptionInfo(False, "Keep only the latest txt2img batch of latents").info(
+                "Reduces memory use in long jobs. Leave off for scripts that need older latents."
+            ),
+        ),
+        (
             ANIMA,
             shared.OptionInfo(
                 False, "Decode Anima images on a secondary GPU while sampling the next image"
@@ -79,10 +87,16 @@ def register_settings():
                 "txt2img iterations, batch size 1 and a separate CUDA GPU with enough free memory."
             ),
         ),
+        (
+            KEEP,
+            shared.OptionInfo(False, "Reuse the secondary Anima decoder across compatible jobs").info(
+                "Keeps a private FP16 decoder on the secondary GPU until model unload or an incompatible job."
+            ),
+        ),
     ):
-        if key == ANIMA and not hasattr(processing, "batch_decoder"):
+        if key in (ANIMA, KEEP) and not hasattr(processing, "batch_decoder"):
             continue
-        if key in (BACKGROUND, ADAPTIVE, HIRES) and not hasattr(processing, "conditioning_batch"):
+        if key in (BACKGROUND, ADAPTIVE, HIRES, LIMIT) and not hasattr(processing, "conditioning_batch"):
             continue
         info.section = section
         info.category_id = "sd"
@@ -229,7 +243,7 @@ def install():
                 type(shared.opts.data_labels[key].default),
                 shared.opts.data_labels[key].default,
             )
-            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND, ADAPTIVE, HIRES, ANIMA)
+            for key in (OPTION, MIN_FREE, LARGE, BACKGROUND, ADAPTIVE, HIRES, ANIMA, KEEP, LIMIT)
             if key in shared.opts.data_labels and key not in schema.model_fields
         }
         if fields:

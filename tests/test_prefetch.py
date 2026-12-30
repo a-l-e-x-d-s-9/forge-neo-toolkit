@@ -56,6 +56,17 @@ class PrefetchTests(unittest.TestCase):
         with patch.object(torch.cuda, "device", return_value=nullcontext()):
             return self.api["sample_wrapper"](fn)(self.p)
 
+    def test_only_discard_older_batches_when_requested(self):
+        sample = self.api["sample_wrapper"](lambda p: list(p.latents_after_sampling))
+        self.p.latents_after_sampling = [1, 2]
+        self.shared.opts.neo_limit_latent_history = True
+        self.assertEqual(sample(self.p), [1, 2])
+        self.p.iteration = 1
+        self.shared.opts.neo_limit_latent_history = False
+        self.assertEqual(sample(self.p), [1, 2])
+        self.shared.opts.neo_limit_latent_history = True
+        self.assertEqual(sample(self.p), [])
+
     def test_parallel_single_encoding_and_real_cache_hit(self):
         self.plan()
         started = threading.Event()
