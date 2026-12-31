@@ -8,6 +8,8 @@ from weakref import WeakKeyDictionary
 
 import torch
 
+from neo_toolkit_runtime import integer, select_gpu, stats
+
 from backend import args, memory_management as mm
 from modules import patches, processing, script_callbacks, shared
 
@@ -60,6 +62,7 @@ def choose_device(p):
         for script in p.scripts.ordered_scripts("postprocess_image"):
             enabled = getattr(script, "is_ad_enabled", None)
             if callable(enabled) and enabled(*p.script_args[script.args_from : script.args_to]):
+                stats.note("Anima decoder", "An image postprocessor can start nested generation")
                 return None
     objects = p.sd_model.forge_objects
     primary = objects.unet.load_device
@@ -72,23 +75,22 @@ def choose_device(p):
         or vae.patcher.patches
         or type(vae.first_stage_model).__name__ != "WanVAE"
     ):
+        stats.note("Anima decoder", "Requires an unpatched Wan VAE on the primary CUDA device")
         return None
     required = max(
-        getattr(shared.opts, "neo_encoder_free_gib", 6) * GIB,
+        (integer(shared.opts, "neo_vae_free_gib", 0, 0, 128)
+         or integer(shared.opts, "neo_encoder_free_gib", 6, 1, 128)) * GIB,
         GIB
         + vae.memory_used_decode(
             (1, vae.latent_channels, 1, p.height // 8, p.width // 8), torch.float16
         ),
     )
-    candidates = []
-    for index in range(torch.cuda.device_count()):
-        device = torch.device("cuda", index)
-        if device in (primary, objects.clip.patcher.load_device):
-            continue
-        free = torch.cuda.mem_get_info(index)[0]
-        if free >= required:
-            candidates.append((free, index))
-    return torch.device("cuda", max(candidates)[1]) if candidates else None
+    device, reason = select_gpu(
+        shared.opts, "neo_vae_device", {primary, objects.clip.patcher.load_device},
+        required, lambda gpu: torch.cuda.mem_get_info(gpu.index)[0],
+    )
+    stats.note("Anima decoder", f"{device} · {reason}" if device else reason)
+    return device
 
 
 class Pipeline:
@@ -105,6 +107,7 @@ class Pipeline:
         _cache.clear()
         if cached and cached[0] == self.key:
             self.model = cached[1]
+            stats.add("Decoder reuses")
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -130,7 +133,7 @@ class Pipeline:
             self.model = None
 
     def decode(self, latent):
-        with torch.inference_mode(), torch.cuda.device(self.device):
+        with stats.timer("VAE decode"), torch.inference_mode(), torch.cuda.device(self.device):
             z = self.model.process_out(latent)
             pixels = self.model.decode(z.to(self.device, dtype=torch.float16))
             pixels = pixels.to("cpu", dtype=torch.float32, copy=True)
@@ -152,6 +155,7 @@ class Pipeline:
             result = future.result()
         except Exception:
             self.disabled = True
+            stats.note("Anima decoder", "Fell back to standard decoding")
             self.model = None
             log.warning("Anima VAE failed, retrying on the primary GPU", exc_info=True)
             result = latent
@@ -173,6 +177,7 @@ class Pipeline:
             or shared.state.skipped
         ):
             self.disabled = True
+            stats.note("Anima decoder", "Fell back to standard decoding")
             return finish(p, n, latent)
         try:
             if self.pool is None:
@@ -187,6 +192,7 @@ class Pipeline:
             future = self.pool.submit(self.decode, latent.to("cpu", copy=True))
         except Exception:
             self.disabled = True
+            stats.note("Anima decoder", "Fell back to standard decoding")
             log.warning("Cannot start Anima decoder, using Forge decoding", exc_info=True)
             return finish(p, n, latent)
         self.pending = future, batch, n, latent, finish, p.save_samples()
@@ -202,6 +208,9 @@ def install():
     @wraps(original)
     def select(p):
         try:
+            if type(p.sd_model).__name__ == "Anima":
+                stats.note("Anima decoder", "Disabled" if not getattr(shared.opts, OPTION, False)
+                           else "Requires compatible multi-iteration txt2img, Full VAE and a free CUDA GPU")
             if eligible(p):
                 device = choose_device(p)
                 if device is not None:
@@ -218,7 +227,15 @@ def install():
         _cache.clear()
         return unload()
 
+    def clear_decoder():
+        count = len(_cache)
+        _cache.clear()
+        return count
+
+    stats.clear_decoder = clear_decoder
+
     def uninstall():
+        stats.clear_decoder = None
         _cache.clear()
         patches.undo(__file__, mm, "unload_all_models")
         patches.undo(__file__, processing, name)

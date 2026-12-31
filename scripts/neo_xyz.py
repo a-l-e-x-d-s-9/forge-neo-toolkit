@@ -266,6 +266,11 @@ class Script(scripts.Script):
         renderer = SimpleNamespace(
             GridAnnotation=images.GridAnnotation, image_grid=images.image_grid, draw_grid_annotations=legend.annotate
         )
-        draw = with_globals(native.draw_xyz_grid, images=renderer)
+        # Keep Toolkit's optional row sizing around the custom grid renderer.
+        draw = native.draw_xyz_grid
+        if hasattr(draw, "_neo_with_renderer"):
+            draw = draw._neo_with_renderer(lambda fn: with_globals(fn, images=renderer))
+        else:
+            draw = with_globals(draw, images=renderer)
         run = with_globals(native.Script.run, draw_xyz_grid=draw)
         return run(self, p, *base)

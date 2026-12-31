@@ -17,7 +17,8 @@ class EncoderTests(unittest.TestCase):
         self.mm.minimum_inference_memory.return_value = 1024**3
         self.mm.get_free_memory.return_value = 7 * 1024**3
         self.mm.get_torch_device.return_value = self.primary
-        self.opts = Mock(
+        self.opts = NS(
+            add_option=Mock(),
             forge_optimize_text_encoder_device=True,
             neo_encoder_free_gib=6,
             neo_encoder_large_moss=True,
@@ -101,4 +102,30 @@ class EncoderTests(unittest.TestCase):
         self.layer.quant_format = "other"
         self.assertEqual(self.place(), self.primary)
         self.p.sd_model = NS()
+        self.assertEqual(self.place(), self.primary)
+
+    def test_model_policy_and_threshold(self):
+        self.p.width = 640
+        self.opts.neo_moss_min_pixels = 0
+        self.assertEqual(self.place(), self.secondary)
+        self.opts.neo_encoder_device = "Primary"
+        self.assertEqual(self.place(), self.primary)
+        self.opts.neo_encoder_device = "Automatic"
+        self.p.sd_model.text_processing_engine_qwen = NS(text_encoder=NS(transformer=NS()))
+        for kind, option in [("MOSS BF16", "neo_encoder_bf16_moss"), ("Krea 2", "neo_encoder_krea")]:
+            self.p.sd_model._neo_encoder_kind = kind
+            setattr(self.opts, option, False)
+            self.assertEqual(self.place(), self.primary)
+            setattr(self.opts, option, True)
+            self.assertEqual(self.place(), self.secondary)
+            setattr(self.opts, option, False)
+            self.assertEqual(self.place(), self.primary)
+
+    def test_unavailable_selected_device(self):
+        self.opts.neo_encoder_device = "cuda:3"
+        self.opts.neo_gpu_fallback = "Primary"
+        self.assertEqual(self.place(), self.primary)
+        self.opts.neo_gpu_fallback = "Automatic"
+        self.assertEqual(self.place(), self.secondary)
+        self.opts.neo_secondary_reserve_gib = 2
         self.assertEqual(self.place(), self.primary)

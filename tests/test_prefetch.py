@@ -357,3 +357,42 @@ class PrefetchTests(unittest.TestCase):
             self.assertIsNone(p._conditioning_batch)
             args.ref_latents = [object()]
             self.assertIsNone(setup(p))
+
+    def test_grid_group_size_preserves_explicit_requests_and_restores_on_exception(self):
+        self.p.override_settings = {}
+        self.proc.conditioning_batch = NS(group_size=lambda p: 8)
+        original = self.p.override_settings
+        def read(p, **kw):
+            return p.override_settings.get("deferred_sampling_group_size")
+        draw = self.api["row_draw"](read)
+        kw = dict(xs=range(14), prepare_cell=True, first_axes_processed="z", second_axes_processed="y")
+        self.assertEqual(draw(self.p, **kw), 14)
+        self.assertIs(self.p.override_settings, original)
+        self.shared.opts.neo_group_limit = 8
+        self.assertEqual(draw(self.p, **kw), 7)
+        kw["first_axes_processed"] = "x"
+        self.assertIsNone(draw(self.p, **kw))
+        kw["first_axes_processed"] = "z"
+        with self.assertRaises(InterruptedError):
+            self.api["row_draw"](Mock(side_effect=InterruptedError))(self.p, **kw)
+        self.assertIs(self.p.override_settings, original)
+        original["neo_match_rows"] = False
+        self.assertIsNone(draw(self.p, **kw))
+        original.update(neo_match_rows=True, deferred_sampling_group_size=4)
+        self.assertEqual(draw(self.p, **kw), 4)
+
+    def test_limit_cache_and_refill_policy(self):
+        size = self.api["limit_group"](lambda p: 16)
+        self.assertEqual(size(self.p), 16)
+        self.shared.opts.neo_group_limit = 6
+        self.assertEqual(size(self.p), 6)
+        self.p.override_settings = {"neo_group_limit": 3}
+        self.assertEqual(size(self.p), 3)
+        self.shared.opts.neo_cache_mib = 8
+        self.plan()
+        self.assertEqual(self.g.remaining, 8 * 1024**2)
+        self.shared.opts.neo_refill_percent = 50
+        self.p.n_iter = 30
+        self.assertIsNotNone(self.api["refill"](self.g, self.p, 12, 6))
+        self.shared.opts.neo_refill_percent = 20
+        self.assertIsNone(self.api["refill"](self.g, self.p, 12, 6))

@@ -2,20 +2,26 @@
 
 Create gallery grids on demand, customize X/Y/Z plot labels and row numbers, and preserve source aspect ratios in img2img.
 
-[Installation](#installation) · [Secondary GPU](#secondary-gpu) · [On-demand grids](#on-demand-grids) · [Img2img dimensions](#img2img-dimensions) · [Test grid API](#test-grid-api)
+[Installation](#installation) · [Performance settings](docs/performance.md) · [Secondary GPU](#secondary-gpu) · [On-demand grids](#on-demand-grids) · [Img2img dimensions](#img2img-dimensions) · [Test grid API](#test-grid-api)
+
+## Performance and diagnostics
+
+Open **Settings → Forge Neo Toolkit** for GPU management, model options, text encoding, grid optimizations, memory management, experimental features and diagnostics. Controls that require missing Forge hooks are hidden. Existing option keys still work. See the [configuration guide](docs/performance.md) for hardware profiles, compatibility and API examples.
+
+Open **Toolkit status** and select **Refresh status** to see the current or last job. Expand **Cache management** there to release an idle Anima decoder without unloading Forge’s checkpoint.
 
 ## Secondary GPU
 
-On Forge Neo builds that include upstream fixes #1743 and #1744, open **Settings → Forge Neo Toolkit GPU** and enable **Automatically use a secondary GPU for Krea 2 and MOSS text encoders**. Apply settings. This is opt-in. Both GPUs must be visible to Forge at startup. Forge keeps its primary device for diffusion.
+On Forge Neo builds that include upstream fixes #1743 and #1744, open **Settings → Forge Neo Toolkit → GPU management** and enable **Automatically use a secondary GPU for Krea 2 and MOSS text encoders**. Apply settings. This is opt-in. Both GPUs must be visible to Forge at startup. Forge keeps its primary device for diffusion.
 
-- Toolkit checks available memory when a job starts. It chooses the eligible secondary CUDA device with the most free memory. The default minimum is 6 GiB. Forge may still offload part of the encoder to RAM.
-- Krea 2 and BF16 MOSS are eligible at all resolutions. Tensor-wise INT8 MOSS is eligible from 1,572,864 pixels (1024 × 1536 in either orientation). Turn off **Include INT8 MOSS** to keep it on the primary GPU. This threshold is based on tests with a 4060 Ti and 2080. Performance depends on hardware and the workload.
+- Toolkit checks available memory when a job starts. In Automatic mode it chooses the eligible secondary CUDA device with the most free memory. The default minimum is 6 GiB. Forge may still offload part of the encoder to RAM.
+- Krea 2 and BF16 MOSS are eligible at all resolutions. Tensor-wise INT8 MOSS is eligible from 1,572,864 pixels (1024 × 1536 in either orientation). Turn off **Allow secondary encoding for tensor-wise INT8 MOSS** to keep it on the primary GPU. This threshold is based on tests with a 4060 Ti and 2080. Performance depends on hardware and the workload.
 - Other models keep their normal placement. Explicit text encoder placement, CPU text encoding and GPU-only launch flags take precedence. Switching devices can change pixels for a fixed seed.
 - For API jobs, set `forge_optimize_text_encoder_device` in `override_settings`. Optional controls are `neo_encoder_free_gib` and `neo_encoder_large_moss`. The next job reevaluates placement without reloading the diffusion checkpoint.
 
 ### Anima asynchronous VAE (experimental)
 
-On a Forge build with the local `modules.processing.batch_decoder` hook, enable **Decode Anima images on a secondary GPU while sampling the next image** under **Settings → Forge Neo Toolkit GPU**. This setting is independent of automatic text encoder placement. For an API job use `neo_anima_async_vae` in `override_settings`. Stock builds without the hook hide this setting.
+On a Forge build with the local `modules.processing.batch_decoder` hook, enable **Decode Anima images on a secondary GPU while sampling the next image** under **Settings → Forge Neo Toolkit → Experimental features**. This setting is independent of automatic text encoder placement. For an API job use `neo_anima_async_vae` in `override_settings`. Stock builds without the hook hide this setting.
 
 The optional [Forge core patch](compat/anima-batch-decoder.patch) targets Forge Neo `137a0bb8`. It keeps Forge’s own image processing and save callbacks on the generation thread. On that revision, with Toolkit installed in `extensions/forge-neo-toolkit`, run these commands from the Forge root if the hook is missing, then restart Forge.
 
@@ -24,7 +30,7 @@ git apply --check extensions/forge-neo-toolkit/compat/anima-batch-decoder.patch 
 git apply extensions/forge-neo-toolkit/compat/anima-batch-decoder.patch
 ```
 
-Use Anima txt2img with batch size 1, at least two iterations and Full VAE decoding. Toolkit places a private FP16 copy of the Wan VAE on the free secondary CUDA device with the most memory. The minimum free memory setting also applies here. **FP16 can change pixels for the same seed.** Disable the setting to reproduce normal Forge output.
+Use Anima txt2img with batch size 1, at least two iterations and Full VAE decoding. Automatic placement puts a private FP16 copy of the Wan VAE on the eligible secondary CUDA device with the most free memory. The decoder inherits the encoder minimum unless you specify its own minimum. **FP16 can change pixels for the same seed.** Disable the setting to reproduce normal Forge output.
 
 One decode can overlap the next sampling pass. Forge runs postprocessing and saving in order on the generation thread and drains the last image before building the grid. Postprocessing can therefore run one iteration later. Disable this option for extensions that need their postprocessing to finish before the next sample starts. Hires fix, active ADetailer, X/Y/Z cells, tiled decoding and explicit VAE placement use the normal path. If secondary decoding fails, Forge retries that latent normally and uses the normal decoder for the rest of the job.
 
@@ -32,9 +38,9 @@ For repeated jobs, enable **Reuse the secondary Anima decoder across compatible 
 
 ### Background prompt encoding
 
-On Forge Neo builds with Batched Conditioning (tested on `137a0bb8`), set **Settings → Optimizations → Batch Prompt Encoding** above 1. Toolkit enables **Encode upcoming Krea 2 and MOSS prompts during sampling** by default when the text encoder and diffusion model are on different CUDA devices. Disable it under **Forge Neo Toolkit GPU** or set `neo_background_encoding` to false for a job. The group size is controlled by `deferred_sampling_group_size`.
+On Forge Neo builds with Batched Conditioning (tested on `137a0bb8`), set **Settings → Optimizations → Batch Prompt Encoding** above 1. Toolkit enables **Encode upcoming Krea 2 and MOSS prompts during sampling** by default when the text encoder and diffusion model are on different CUDA devices. Disable it under **Forge Neo Toolkit → Text encoding** or set `neo_background_encoding` to false for a job. The group size is controlled by `deferred_sampling_group_size`.
 
-Forge parses both current and upcoming prompts. For multi-iteration txt2img jobs, **Refill groups of upcoming prompts during sampling** uses the Batch Prompt Encoding value as its target. With a target of 12, the worker prepares up to 12 future iterations. When four or fewer remain, it refills toward 12. The worker finishes its current request when sampling ends, so Forge can safely change model state before the next iteration. The Qwen engines still encode individual lines within each group. Set `neo_adaptive_prefetch` to false to restore the original fixed groups.
+Forge parses both current and upcoming prompts. For multi-iteration txt2img jobs, **Refill groups of upcoming prompts during sampling** uses the Batch Prompt Encoding value as its target. With a target of 12, the worker prepares up to 12 future iterations. At the default refill threshold, when four or fewer remain, it refills toward 12. The worker finishes its current request when sampling ends, so Forge can safely change model state before the next iteration. The Qwen engines still encode individual lines within each group. Set `neo_adaptive_prefetch` to false to restore the original fixed groups.
 
 Forge validates the encoder and LoRA context before cache reuse. The byte budget stays bounded. Grid and Replay jobs retain their script-defined groups. Grid scripts with a `preview_prompt_prefetch` hook can predict seeded prompt variations on a copy.
 
@@ -42,18 +48,37 @@ Toolkit can also prepare text containing emphasis syntax such as `(blue:1.3)` an
 
 Single-GPU jobs, reference conditioning, Hires fix, refiners and unsupported models skip background encoding. A failed speculative request falls back to encoding when the real prompt is needed.
 
+### Krea 2 diffusion steps (experimental)
+
+Four independent switches under **Settings → Forge Neo Toolkit → Model optimizations** default to enabled for compatible CUDA txt2img runs, including grid cells. They apply to the Krea 2 transformer blocks during sampling. Hires fix, references, refiners, partial model loads and online weight patches bypass these paths.
+
+| Setting and API key | What changes | Toolkit status counter |
+| --- | --- | --- |
+| Native grouped-query attention (`neo_krea_gqa`) | SageAttention 2 processes the original key and value heads without expanding them first. | Krea native GQA calls |
+| Fast FP8 accumulation (`neo_krea_fast_accum`) | Uses reduced accumulation precision for eligible FP8 matrix products. This can change pixels. Disable it first if quality changes. | Krea fast FP8 calls |
+| Reuse FP8 inputs (`neo_krea_fp8_reuse`) | Shares a converted activation across the attention projections or the two feed-forward inputs within a block. | Krea FP8 input reuses |
+| Rotary embeddings (`neo_krea_positions`) | Reuses the frequency tensor for one spatial grid and sequence size at a time. A different aspect ratio invalidates it. | Krea position hits |
+
+Both FP8 options require Forge's `--fast-fp8` with plain E4M3 or Forge’s tensor-scaled E4M3 linear layers. Scaled checkpoints keep their per-layer weight scales, including updates from LoRAs. Only projections sharing an input and its scale reuse a conversion. Layers configured for full-precision multiplication use Forge’s normal path. The switches do not change checkpoint storage. Refresh **Toolkit status** after sampling. Zero counts indicate that the corresponding path was unused. To compare with stock diffusion blocks, turn off all four switches and repeat the same seed, prompt, resolution and LoRA combination.
+
+### Krea 2 text reuse across sampling steps (experimental)
+
+Under **Settings → Forge Neo Toolkit → Model optimizations**, **Reuse Krea 2 text processing across sampling steps** (`neo_krea_step_cache`, enabled by default) caches the diffusion model’s text fusion and projection. It works independently of background prompt encoding and grid reuse. It keeps a copy of one text input up to 64 MiB plus its processed features on the same device. The cache expires when sampling finishes or is interrupted.
+
+In **Toolkit status**, compare **Krea text computations** and **Krea step cache hits**. An eight-step run with one model call per step and unchanged conditioning should show one computation and seven hits. The counters accumulate across batches. A change in conditioning or weight patch IDs triggers a fresh computation. Disable the option to compare timing and output with the same checkpoint, seed and prompt.
+
 ### Krea 2 LoRA grids
 
-Two options under **Settings → Forge Neo Toolkit GPU** default to on for compatible X/Y/Z plots. Each can be disabled independently in the UI or via API overrides.
+Two options under **Settings → Forge Neo Toolkit → Grid optimizations** default to on for compatible X/Y/Z plots. Each can be disabled independently in the UI or via API overrides.
 
 - **Keep unchanged Krea 2 layers on the GPU between grid rows** (`neo_grid_resident`) applies to fully loaded CUDA models using `float8-e4m3fn`. When the next LoRA combination targets the same weights, Forge restores those weights from its original CPU backups and applies the new combination. Other layers stay on the GPU. Partial loads, changes in the target weights and on-the-fly LoRAs use the standard loader.
-- **Reuse matching Krea 2 text embeddings between grid rows** (`neo_grid_text`) requires background encoding and grouped prompts. Set `deferred_sampling_group_size` to the row width for seed columns. Only matching prompt inputs from the same plot and unchanged text encoder can reuse embeddings. Changes to diffusion-only LoRAs are allowed. A LoRA that patches the text encoder disables this reuse. The cache shares Forge’s existing memory budget and ends with the plot.
+- **Reuse matching Krea 2 text embeddings between grid rows** (`neo_grid_text`) requires background encoding and grouped prompts. Automatic row matching handles compatible seed columns. An explicit `deferred_sampling_group_size` takes priority over automatic matching. Only matching prompt inputs from the same plot and unchanged text encoder can reuse embeddings. Changes to diffusion-only LoRAs are allowed. A LoRA that patches the text encoder disables this reuse. The cache shares Forge’s existing memory budget and ends with the plot.
 
 Tested with Forge Neo `f8fb5427`. Both options work independently of cell batching.
 
 ### Hires fix
 
-**Reuse matching Krea 2 and MOSS text features during Hires fix** is independent of secondary GPU placement. Both passes still use Forge’s prompt parser and schedules. Within one batch, matching text can reuse raw Qwen features when the prompts, networks and checkpoint agree. References, refiners and custom second-pass modules bypass reuse. Set `neo_hires_text` to false to disable it. Both new options default to enabled under **Settings → Forge Neo Toolkit GPU**.
+**Reuse matching Krea 2 and MOSS text features during Hires fix** is independent of secondary GPU placement. Both passes still use Forge’s prompt parser and schedules. Within one batch, matching text can reuse raw Qwen features when the prompts, networks and checkpoint agree. References, refiners and custom second-pass modules bypass reuse. Set `neo_hires_text` to false to disable it. Both new options default to enabled under **Settings → Forge Neo Toolkit → Grid optimizations**.
 
 ## Long txt2img jobs
 
@@ -133,11 +158,11 @@ Alternatively, run this command from the Forge Neo root directory.
 git clone https://github.com/a-l-e-x-d-s-9/forge-neo-toolkit.git extensions/forge-neo-toolkit
 ```
 
-Restart Forge Neo after installation. No additional packages or core edits are required. To disable the extension, use the Extensions tab and restart.
+Restart Forge Neo after installation. Standard features require no additional packages or core edits. Experimental Anima decoding requires the optional hook described above. To disable the extension, use the Extensions tab and restart.
 
 ## Compatibility and testing
 
-Secondary GPU selection was tested with Forge Neo `1619d0db`. Earlier grid and sizing tools were tested with Forge Neo `8b582a82` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
+The settings and status panel were tested with Forge Neo `f8fb5427` and Gradio 4.40.0. Secondary GPU selection was also tested with Forge Neo `1619d0db`. Earlier grid and sizing tools were tested with Forge Neo `8b582a82` and Gradio 4.40.0. Run the component tests with Forge Neo’s Python from this directory using `python -m unittest discover -s tests`.
 
 ## License
 

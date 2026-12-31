@@ -10,6 +10,9 @@ from types import FunctionType, SimpleNamespace
 
 import torch
 
+from neo_krea import krea_sampling
+from neo_toolkit_runtime import integer, stats
+
 from backend import memory_management as mm
 from backend.args import dynamic_args
 from backend.text_processing import emphasis
@@ -20,6 +23,66 @@ OPTION = "neo_background_encoding"
 PENDING = "_neo_pending_encoding"
 CACHE = object()
 ACTIVE_GRID = ContextVar("neo_krea_grid", default=None)
+
+
+def option(p, key, default):
+    return (getattr(p, "override_settings", None) or {}).get(key, getattr(shared.opts, key, default))
+
+
+def supports_groups(p):
+    return (option(p, "forge_preset", "") in ("krea", "moss")
+            or type(getattr(p, "sd_model", None)).__name__ in ("Krea2", "MOSSImage"))
+
+
+def limit_group(original):
+    @wraps(original)
+    def size(p):
+        value = original(p)
+        if value > 1 and supports_groups(p):
+            maximum = integer(shared.opts, "neo_group_limit", 0, 0, 32,
+                              override=(getattr(p, "override_settings", None) or {}))
+            value = min(maximum or 32, value)
+        return value
+    return size
+
+
+def row_draw(original):
+    """Set the size before Forge creates groups and copies the per-cell overrides."""
+    @wraps(original)
+    def draw(p, *args, **kwargs):
+        overrides = getattr(p, "override_settings", None)
+        width = len(kwargs.get("xs", ()))
+        if (not kwargs.get("prepare_cell") or width < 1 or overrides is None
+                or "deferred_sampling_group_size" in overrides
+                or "x" in (kwargs.get("first_axes_processed"), kwargs.get("second_axes_processed"))
+                or not option(p, "neo_match_rows", True) or not supports_groups(p)
+                or processing.conditioning_batch.group_size(p) <= 1):
+            return original(p, *args, **kwargs)
+        limit = integer(shared.opts, "neo_group_limit", 0, 0, 32, override=overrides) or 32
+        # For wide rows use equal subgroups where possible.
+        size = next((n for n in range(min(width, limit), 1, -1) if width % n == 0), min(width, limit))
+        p.override_settings = dict(overrides, deferred_sampling_group_size=size)
+        try:
+            return original(p, *args, **kwargs)
+        finally:
+            p.override_settings = overrides
+    draw._neo_with_renderer = lambda render: row_draw(render(original))
+    return draw
+
+
+def install_plot(*args):
+    from pathlib import Path
+    from modules import scripts
+
+    for data in scripts.scripts_data:
+        if Path(data.path).name != "xyz_grid.py":
+            continue
+        plot = data.module
+        if not hasattr(plot, "draw_xyz_grid") or patches.original(__file__, plot, "draw_xyz_grid") is not None:
+            continue
+        patches.patch(__file__, plot, "draw_xyz_grid", row_draw(plot.draw_xyz_grid))
+        script_callbacks.on_script_unloaded(
+            lambda plot=plot: patches.undo(__file__, plot, "draw_xyz_grid"))
 
 
 def grid_groups(original):
@@ -38,13 +101,24 @@ def grid_groups(original):
 
 
 def grid_encoder(group, p, patcher):
-    if (patcher is None or type(p.sd_model).__name__ != "Krea2"
-            or not getattr(shared.opts, "neo_grid_text", True)
-            or patcher is not p.sd_model.forge_objects_original.clip.patcher
-            or patcher.patches or patcher.object_patches or patcher.weight_wrapper_patches
-            or set(p.extra_network_data or {}) - {"lora"}):
+    if type(p.sd_model).__name__ != "Krea2":
+        return
+    if not getattr(shared.opts, "neo_grid_text", True):
+        reason = "Disabled"
+    elif patcher is None:
+        reason = "Requires compatible background encoding"
+    elif (patcher is not p.sd_model.forge_objects_original.clip.patcher
+          or patcher.patches or patcher.object_patches or patcher.weight_wrapper_patches):
+        reason = "Text encoder changed or has patches"
+    elif set(p.extra_network_data or {}) - {"lora"}:
+        reason = "Additional networks may change the prompt"
+    else:
+        reason = None
+    if reason:
+        stats.note("Grid reuse", reason)
         vars(group).pop("_neo_row", None)
         return
+    stats.note("Grid reuse", "Waiting for matching prompts")
     group._neo_encoder = patcher
 
 
@@ -61,6 +135,88 @@ def inherit_grid_cache(group):
             and context[3:] == current[3:] and not group.cache and 0 < remaining <= group.remaining):
         group.cache, group.remaining = cache, remaining
         group._neo_has_cache = background
+        group._neo_inherited_keys = set(cache)
+
+
+ACTIVE_FUSION = ContextVar("neo_krea_fusion", default=None)
+
+
+def krea_step_cache(original):
+    """Reuse Krea's text-only layers within one txt2img sampling call."""
+    @wraps(original)
+    def sample(p, *args, **kwargs):
+        model = p.sd_model
+        if (type(model).__name__ != "Krea2" or not option(p, "neo_krea_step_cache", True)
+                or p.enable_hr or p.refiner_checkpoint_info or model.ref_latents
+                or model.ini_latent is not None or set(p.extra_network_data or {}) - {"lora"}):
+            return original(p, *args, **kwargs)
+
+        kmodel = model.forge_objects.unet.model
+        dit = getattr(kmodel, "diffusion_model", None)
+        fusion = getattr(dit, "txtfusion", None)
+        mlp = getattr(dit, "txtmlp", None)
+        if (type(dit).__name__ != "SingleStreamDiT" or type(fusion).__name__ != "TextFusionTransformer"
+                or type(mlp) is not torch.nn.Sequential
+                or any("forward" in vars(m) or m._forward_hooks or m._forward_pre_hooks
+                       for root in (fusion, mlp) for m in root.modules())):
+            return original(p, *args, **kwargs)
+
+        # Forge builds fresh concatenated tensors each step. Object identity or
+        # a CUDA address cannot establish equality across denoiser calls.
+        fuse, project = fusion.forward, mlp.forward
+        source = fused = projected = signature = None
+        owner = object()
+
+        def cached_fusion(x, mask=None, transformer_options=None):
+            nonlocal source, fused, projected, signature
+            options = transformer_options if transformer_options is not None else {}
+            patcher = model.forge_objects.unet
+            if (ACTIVE_FUSION.get() is not owner or torch.is_grad_enabled() or mask is not None
+                    or dynamic_args.ref_latents or patcher.model is not kmodel or kmodel.model_lowvram
+                    or patcher.object_patches or patcher.weight_wrapper_patches
+                    or options.get("optimized_attention_override") or options.get("patches")
+                    or x.ndim != 4 or x.numel() * x.element_size() > 64 * 1024**2):
+                source = fused = projected = signature = None
+                return fuse(x, mask=mask, transformer_options=options)
+
+            key = (patcher.patches_uuid, kmodel.current_weight_patches_uuid,
+                   x.device, x.dtype, x.shape, x.stride(), torch.is_autocast_enabled())
+            if signature == key and projected is not None and torch.equal(source, x):
+                return fused
+
+            # TextFusionBlock uses in-place residuals. Snapshot before fusion.
+            source = fused = projected = signature = None
+            source = x.detach().clone()
+            fused = fuse(x, mask=mask, transformer_options=options)
+            signature = key
+            return fused
+
+        def cached_projection(x):
+            nonlocal projected
+            # SingleStreamDiT feeds txtfusion straight into txtmlp. Keep this
+            # identity check local to that pair, never to the sampler input.
+            if x is not fused or ACTIVE_FUSION.get() is not owner:
+                return project(x)
+            if projected is None:
+                projected = project(x)
+                stats.add("Krea text computations")
+            else:
+                stats.add("Krea step cache hits")
+            return projected
+
+        token = ACTIVE_FUSION.set(owner)
+        try:
+            fusion.forward = cached_fusion
+            mlp.forward = cached_projection
+            return original(p, *args, **kwargs)
+        finally:
+            # Restore class dispatch even on interruption, OOM or sampler errors.
+            for module, wrapper in ((fusion, cached_fusion), (mlp, cached_projection)):
+                if vars(module).get("forward") is wrapper:
+                    del module.forward
+            source = fused = projected = signature = None
+            ACTIVE_FUSION.reset(token)
+    return sample
 
 
 def grid_sampling(original):
@@ -97,6 +253,7 @@ def resident_load(original):
             # Restore the original patched tensors from Forge's CPU backup.
             # None leaves all other layers where they are. The native loader
             # will reapply the new LoRAs and handle failures as usual.
+            stats.add("Resident layer transitions")
             extra_memory += patcher.loaded_size()
             patcher.unpatch_model(None, unpatch_weights=True)
         return original(patcher, device_to, extra_memory, force_patch_weights=force_patch_weights)
@@ -180,7 +337,9 @@ def refill(group, p, high, end):
     """Preview a group at a time. Count future iterations, not unique strings."""
     # Forge bypasses ConditioningBatch on a final singleton.
     last = p.n_iter - 1 - int(p.n_iter % high == 1)
-    if end >= last or end - p.iteration > high // 3:
+    percent = integer(shared.opts, "neo_refill_percent", 33, 0, 90)
+    threshold = high // 3 if percent == 33 else high * percent // 100
+    if end >= last or end - p.iteration > threshold:
         return None
     start = max(end, p.iteration) + 1
     stop = min(last, p.iteration + high)
@@ -201,6 +360,10 @@ def setup_wrapper(original):
         if not fresh and not hasattr(group, "_neo_end"):
             return original(group, p)
         patcher = split_encoder(p)
+        if fresh and supports_groups(p):
+            budget = integer(shared.opts, "neo_cache_mib", 0, 0, 2048)
+            if budget and not group.cache:
+                group.remaining = budget * 1024**2
         if getattr(p, "is_xyz_pass", False) and fresh:
             group.upcoming = preview_jobs(group.upcoming)
             grid_encoder(group, p, patcher)
@@ -271,6 +434,12 @@ def conditioning_wrapper(original):
         params = dynamic_args.last_extra_generation_params
         key = (tuple(texts), texts.is_negative_prompt, texts.width, texts.height,
                texts.distilled_cfg_scale, tuple(params.items()))
+        if not group.preparing:
+            cached_key = key if key in group.cache else (CACHE, key)
+            if cached_key in group.cache:
+                stats.add("Prompt cache hits")
+                if cached_key in getattr(group, "_neo_inherited_keys", ()):
+                    stats.add("Cross-row cache hits")
         if key in group.cache:
             return original(group, texts)
         cached = group.cache.get((CACHE, key))
@@ -305,7 +474,9 @@ def encode(group, engine, device, pending, weighted_call, pause):
                 break
             if state.interrupted or state.stopping_generation or state.skipped or not group.remaining:
                 break
-            values, metadata = weighted_call(lines) if weighted else (engine(lines), {})
+            with stats.timer("Background encoding"):
+                values, metadata = weighted_call(lines) if weighted else (engine(lines), {})
+            stats.add("Prompts encoded in background", len(lines))
             if len(values) != len(lines):
                 continue
             size = sum(t.numel() * t.element_size() for t in values)
@@ -368,6 +539,7 @@ class HiresText:
         key = (patcher.patches_uuid, self.model.current_lora_hash, tuple(texts),
                texts.is_negative_prompt, tuple(params.items()))
         if key in self.cache:
+            stats.add("Hires cache hits")
             tensors, metadata = self.cache[key]
             params.update(metadata)
             return [value.clone() for value in tensors]
@@ -413,11 +585,14 @@ def install():
     hooks = ((batch, "setup_conds", setup_wrapper),
              (batch, "get_learned_conditioning", conditioning_wrapper),
              (processing.StableDiffusionProcessingTxt2Img, "setup_conds", hires_wrapper),
-             (processing.StableDiffusionProcessingTxt2Img, "sample", lambda fn: grid_sampling(sample_wrapper(fn))))
+             (processing.StableDiffusionProcessingTxt2Img, "sample", lambda fn: grid_sampling(krea_sampling(krea_step_cache(sample_wrapper(fn)), option))))
     if not all(hasattr(cls, name) for cls, name, _ in hooks):
         return
     if hasattr(processing.conditioning_batch, "grouped_jobs"):
-        hooks += ((processing.conditioning_batch, "grouped_jobs", grid_groups),)
+        hooks += ((processing.conditioning_batch, "grouped_jobs", grid_groups),
+                  (processing.conditioning_batch, "group_size", limit_group))
+        script_callbacks.on_before_ui(install_plot)
+        script_callbacks.on_app_started(install_plot)
     try:
         from backend.patcher.base import ModelPatcher
     except ImportError:

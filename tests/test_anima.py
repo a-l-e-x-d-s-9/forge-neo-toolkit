@@ -153,3 +153,15 @@ class AnimaTests(unittest.TestCase):
             pipe.flush()
         finish.assert_called_once()
         self.assertIsNone(self.pipe.model)
+
+    def test_vae_independent_minimum_and_selection(self):
+        self.opts.neo_encoder_free_gib = 10
+        self.opts.neo_vae_free_gib = 3
+        self.opts.neo_vae_device = "cuda:1"
+        with (patch.object(torch.cuda, "device_count", return_value=3),
+              patch.object(torch.cuda, "mem_get_info", side_effect=lambda i: ((i+4)*2**30, 8*2**30))):
+            self.assertEqual(self.api["choose_device"](self.p), torch.device("cuda:1"))
+            self.p.sd_model.forge_objects.clip.patcher.load_device = torch.device("cuda:1")
+            self.assertEqual(self.api["choose_device"](self.p), torch.device("cuda:2"))
+            self.opts.neo_gpu_fallback = "Primary"
+            self.assertIsNone(self.api["choose_device"](self.p))
